@@ -7,9 +7,10 @@ set -euo pipefail
 # Set component name for logging
 export CRUCIBLE_COMPONENT="laravel_nginx"
 
-# Load progress library if present
-PROGRESS_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/progress.sh"
-[[ -f "$PROGRESS_LIB" ]] && source "$PROGRESS_LIB"
+# Load libraries
+LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib"
+[[ -f "$LIB_DIR/progress.sh" ]] && source "$LIB_DIR/progress.sh"
+[[ -f "$LIB_DIR/supervisor.sh" ]] && source "$LIB_DIR/supervisor.sh"
 
 if ! command -v gum >/dev/null 2>&1; then
   echo "[laravel-nginx][warn] gum not found; proceeding without UI prompts" >&2
@@ -29,6 +30,7 @@ FORCE_INSTALL=false
 UPDATE_EXISTING=false
 CONFIGURE_SUPERVISOR=false
 QUEUE_WORKERS=1
+SETUP_SSL=false
 
 # Interactive user input using gum
 get_user_input() {
@@ -131,6 +133,15 @@ get_user_input() {
     else
       gum style --faint "Tip: Install Supervisor to manage Laravel queue workers automatically"
     fi
+
+    # Ask about SSL
+    if command_exists certbot; then
+      if gum confirm "Setup SSL with Certbot now?"; then
+        SETUP_SSL=true
+      fi
+    else
+      gum style --faint "Tip: Install Certbot to enable SSL support"
+    fi
   fi
 
   # Summary
@@ -144,6 +155,7 @@ get_user_input() {
   [[ "$UPDATE_EXISTING" == "true" ]] && gum style --faint "Mode: Update existing"
   [[ "$FORCE_INSTALL" == "true" ]] && gum style --faint "Force overwrite: Yes"
   [[ "$CONFIGURE_SUPERVISOR" == "true" ]] && gum style --faint "Supervisor Queue Workers: $QUEUE_WORKERS"
+  [[ "$SETUP_SSL" == "true" ]] && gum style --faint "SSL Setup: Yes"
   echo
   
   if ! gum confirm "Proceed with installation?"; then
@@ -545,13 +557,9 @@ configure_supervisor() {
     return 0
   fi
 
-  local sudo_cmd
-  sudo_cmd=$(need_sudo || true)
-
   # Create a safe program name from domain (replace dots and special chars)
   local program_name
   program_name="laravel-worker-${DOMAIN//[^a-zA-Z0-9]/-}"
-  local config_file="/etc/supervisor/conf.d/${program_name}.conf"
 
   if declare -f log_info >/dev/null 2>&1; then
     log_info "Configuring Supervisor for Laravel queue workers"
@@ -565,43 +573,48 @@ configure_supervisor() {
     run_user="nginx"
   fi
 
-  # Backup existing configuration if it exists
-  if [[ -f "$config_file" ]]; then
-    if declare -f backup_file >/dev/null 2>&1; then
-      backup_file "$config_file"
-    else
-      local backup_suffix=".bak.$(date +%Y%m%d%H%M%S)"
-      ${sudo_cmd:-} cp "$config_file" "${config_file}${backup_suffix}" || true
+  # Check if already exists (from lib)
+  if declare -f get_configured_programs >/dev/null 2>&1; then
+    local existing
+    existing=$(get_configured_programs)
+    if echo "$existing" | grep -q "^$program_name$"; then
+      if declare -f log_info >/dev/null 2>&1; then
+        log_info "Removing existing supervisor config for update"
+      fi
+      remove_supervisor_program "$program_name"
     fi
   fi
 
-  # Create Supervisor configuration for Laravel queue worker
-  cat <<EOF | ${sudo_cmd:-} tee "$config_file" >/dev/null
-[program:$program_name]
-process_name=%(program_name)s_%(process_num)02d
-command=php $PROJECT_PATH/artisan queue:work --sleep=3 --tries=3 --max-time=3600
-autostart=true
-autorestart=true
-stopasgroup=true
-killasgroup=true
-user=$run_user
-numprocs=$QUEUE_WORKERS
-redirect_stderr=true
-stdout_logfile=$PROJECT_PATH/storage/logs/worker.log
-stopwaitsecs=3600
-EOF
-
-  # Reload Supervisor configuration
-  gum spin --spinner line --title "Reloading Supervisor configuration" -- bash -c "
-    ${sudo_cmd:-} supervisorctl reread >/dev/null 2>&1
-    ${sudo_cmd:-} supervisorctl update >/dev/null 2>&1
-    ${sudo_cmd:-} supervisorctl start ${program_name}:* >/dev/null 2>&1 || true
-  "
+  # Use library function to add program
+  add_supervisor_program \
+    "$program_name" \
+    "php $PROJECT_PATH/artisan queue:work --sleep=3 --tries=3 --max-time=3600" \
+    "$run_user" \
+    "$QUEUE_WORKERS" \
+    "$PROJECT_PATH/storage/logs/worker.log" \
+    "stopasgroup=true\nkillasgroup=true"
 
   # Display status
   if declare -f log_info >/dev/null 2>&1; then
     log_info "Supervisor configured successfully"
     log_info "Check status with: supervisorctl status ${program_name}:*"
+  fi
+}
+
+# Setup SSL using Certbot
+setup_ssl() {
+  if [[ "$SETUP_SSL" != "true" ]]; then
+    return 0
+  fi
+
+  local sudo_cmd
+  sudo_cmd=$(need_sudo || true)
+
+  if command_exists certbot; then
+    gum spin --spinner line --title "Requesting SSL certificate..." -- \
+      ${sudo_cmd:-} certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --register-unsafely-without-email
+  else
+    gum style --foreground 196 "Certbot not found. Skipping SSL setup."
   fi
 }
 
@@ -679,6 +692,7 @@ main() {
   setup_laravel_app
   create_nginx_config
   configure_supervisor
+  setup_ssl
 
   # Summary and important notice
   gum style --foreground 82 --bold "Laravel + Nginx installation complete!"
@@ -690,9 +704,13 @@ main() {
   gum style --faint "   $DOMAIN → $(curl -s ifconfig.me 2>/dev/null || echo "YOUR_SERVER_IP")"
   echo
   gum style --faint "2. Wait for DNS propagation (may take up to 24 hours)"
-  echo
-  gum style --faint "3. Optional: Set up SSL certificate:"
-  gum style --faint "   sudo certbot --nginx -d $DOMAIN"
+
+  if [[ "$SETUP_SSL" != "true" ]]; then
+    echo
+    gum style --faint "3. Optional: Set up SSL certificate manually:"
+    gum style --faint "   sudo certbot --nginx -d $DOMAIN"
+  fi
+
   echo
   gum style --faint "Application Details:"
   gum style --faint "• Domain: $DOMAIN"

@@ -186,6 +186,7 @@ main() {
   gum style --faint "• Use 'supervisorctl reread' to reload configurations"
   gum style --faint "• Use 'supervisorctl update' to apply changes"
   gum style --faint "• Use 'supervisorctl status' to check running programs"
+  gum style --faint "• Or use the interactive manager: ./install/operation/manage_supervisor.sh"
 
   # Run health check
   run_supervisor_health_check
